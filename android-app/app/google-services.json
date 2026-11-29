@@ -14,6 +14,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "328453539320-8u3ncvkbati05ddkglr7ekovfjnon3at.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.jalmeter.app",
+            "certificate_hash": "684b1c7b63308df173c9c06db0f2ceea00def2b6"
+          }
+        },
+        {
           "client_id": "328453539320-mh717v6o5sj5fcj2n91dd3m755p6nrhn.apps.googleusercontent.com",
           "client_type": 3
         }
