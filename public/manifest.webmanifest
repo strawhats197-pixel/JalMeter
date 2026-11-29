@@ -1,0 +1,9 @@
+{
+  "name": "JalMeter — Water Pump Billing",
+  "short_name": "JalMeter",
+  "description": "Multi-phone water pump motor logger and farmer billing app",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#0F4C81"
+}

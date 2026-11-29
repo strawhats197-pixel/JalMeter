@@ -1,0 +1,551 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Primitive Helpers
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidMemberUids(uids) {
+      return uids is list
+        && uids.size() >= 1
+        && uids.size() <= 4
+        && uids[0] is string
+        && isValidId(uids[0]);
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isVerifiedUser()
+        && isValidId(workspaceId)
+        && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+        && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isVerifiedUser()
+        && isValidId(workspaceId)
+        && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+        && (
+          get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid == request.auth.uid
+          || exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
+        );
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'activeWorkspaceId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'activeWorkspaceId', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && isValidId(data.activeWorkspaceId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMembership(data, workspaceId) {
+      return data.keys().hasAll(['workspaceId', 'workspaceName', 'role', 'joinedAt'])
+        && data.keys().hasOnly(['workspaceId', 'workspaceName', 'role', 'joinedAt'])
+        && data.workspaceId == workspaceId
+        && isValidId(data.workspaceId)
+        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 80
+        && data.role in ['owner', 'operator']
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidWorkspace(data, workspaceId) {
+      return data.keys().hasAll(['id', 'name', 'ownerUid', 'memberUids', 'hourlyRate', 'inviteCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'ownerUid', 'memberUids', 'hourlyRate', 'inviteCode', 'createdAt', 'updatedAt'])
+        && data.id == workspaceId
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidId(data.ownerUid)
+        && isValidMemberUids(data.memberUids)
+        && data.ownerUid in data.memberUids
+        && (data.hourlyRate is int || data.hourlyRate is float)
+        && data.hourlyRate > 0 && data.hourlyRate <= 50000
+        && data.inviteCode is string && data.inviteCode.size() == 6 && data.inviteCode.matches('^[A-Z0-9]{6}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceInvite(data, inviteCode) {
+      return data.keys().hasAll(['inviteCode', 'workspaceId', 'workspaceName', 'ownerUid', 'createdAt'])
+        && data.keys().hasOnly(['inviteCode', 'workspaceId', 'workspaceName', 'ownerUid', 'createdAt'])
+        && data.inviteCode == inviteCode
+        && data.inviteCode is string && data.inviteCode.size() == 6 && data.inviteCode.matches('^[A-Z0-9]{6}$')
+        && isValidId(data.workspaceId)
+        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 80
+        && isValidId(data.ownerUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data, memberId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'inviteCodeUsed', 'ownerUid', 'memberUids', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'inviteCodeUsed', 'ownerUid', 'memberUids', 'joinedAt'])
+        && data.uid == memberId
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && data.role in ['owner', 'operator']
+        && data.inviteCodeUsed is string && data.inviteCodeUsed.size() == 6 && data.inviteCodeUsed.matches('^[A-Z0-9]{6}$')
+        && isValidId(data.ownerUid)
+        && isValidMemberUids(data.memberUids)
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidConnectedDevice(data, deviceId) {
+      return data.keys().hasAll(['id', 'deviceName', 'operatorUid', 'operatorName', 'ownerUid', 'memberUids', 'createdAt', 'lastActiveAt'])
+        && data.keys().hasOnly(['id', 'deviceName', 'operatorUid', 'operatorName', 'ownerUid', 'memberUids', 'createdAt', 'lastActiveAt'])
+        && data.id == deviceId
+        && isValidId(data.id)
+        && data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80
+        && isValidId(data.operatorUid)
+        && data.operatorName is string && data.operatorName.size() >= 1 && data.operatorName.size() <= 100
+        && isValidId(data.ownerUid)
+        && isValidMemberUids(data.memberUids)
+        && data.createdAt is timestamp
+        && data.lastActiveAt is timestamp;
+    }
+
+    function isValidMotorState(data) {
+      return data.keys().hasAll([
+          'status', 'sessionId', 'farmerId', 'farmerName', 'farmId', 'farmName',
+          'startedAtMs', 'pausedAtMs', 'accumulatedPausedMs', 'hourlyRateAtStart',
+          'startedByUid', 'startedByDeviceId', 'startedByDeviceName',
+          'ownerUid', 'memberUids', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'status', 'sessionId', 'farmerId', 'farmerName', 'farmId', 'farmName',
+          'startedAtMs', 'pausedAtMs', 'accumulatedPausedMs', 'hourlyRateAtStart',
+          'startedByUid', 'startedByDeviceId', 'startedByDeviceName',
+          'ownerUid', 'memberUids', 'updatedAt'
+        ])
+        && data.status in ['idle', 'running', 'paused']
+        && (data.sessionId == null || (data.sessionId is string && data.sessionId.size() <= 128))
+        && (data.farmerId == null || (data.farmerId is string && data.farmerId.size() <= 128))
+        && (data.farmerName == null || (data.farmerName is string && data.farmerName.size() <= 100))
+        && (data.farmId == null || (data.farmId is string && data.farmId.size() <= 128))
+        && (data.farmName == null || (data.farmName is string && data.farmName.size() <= 100))
+        && (data.startedAtMs == null || (data.startedAtMs is int && data.startedAtMs > 0))
+        && (data.pausedAtMs == null || (data.pausedAtMs is int && data.pausedAtMs > 0))
+        && data.accumulatedPausedMs is int && data.accumulatedPausedMs >= 0
+        && (data.hourlyRateAtStart is int || data.hourlyRateAtStart is float) && data.hourlyRateAtStart >= 0
+        && (data.startedByUid == null || (data.startedByUid is string && data.startedByUid.size() <= 128))
+        && (data.startedByDeviceId == null || (data.startedByDeviceId is string && data.startedByDeviceId.size() <= 128))
+        && (data.startedByDeviceName == null || (data.startedByDeviceName is string && data.startedByDeviceName.size() <= 80))
+        && isValidId(data.ownerUid)
+        && isValidMemberUids(data.memberUids)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFarmer(data, farmerId) {
+      return data.keys().hasAll(['id', 'name', 'mobile', 'ownerUid', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'mobile', 'ownerUid', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.id == farmerId
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.mobile is string && data.mobile.size() >= 5 && data.mobile.size() <= 20 && data.mobile.matches('^[0-9+\\-\\s()]{5,20}$')
+        && isValidId(data.ownerUid)
+        && isValidMemberUids(data.memberUids)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFarm(data, farmId) {
+      return data.keys().hasAll(['id', 'farmerId', 'name', 'ownerUid', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'farmerId', 'name', 'ownerUid', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.id == farmId
+        && isValidId(data.id)
+        && isValidId(data.farmerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && isValidId(data.ownerUid)
+        && isValidMemberUids(data.memberUids)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMotorSession(data, sessionId) {
+      return data.keys().hasAll([
+          'id', 'farmerId', 'farmerName', 'farmId', 'farmName', 'date',
+          'startTimeMs', 'stopTimeMs', 'pausedMinutes', 'pausedMs',
+          'billableMinutes', 'hourlyRateSnapshot', 'chargeAmount',
+          'source', 'notes', 'loggedByUid', 'loggedByDeviceName',
+          'ownerUid', 'memberUids', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'farmerId', 'farmerName', 'farmId', 'farmName', 'date',
+          'startTimeMs', 'stopTimeMs', 'pausedMinutes', 'pausedMs',
+          'billableMinutes', 'hourlyRateSnapshot', 'chargeAmount',
+          'source', 'notes', 'loggedByUid', 'loggedByDeviceName',
+          'ownerUid', 'memberUids', 'createdAt', 'updatedAt'
+        ])
+        && data.id == sessionId
+        && isValidId(data.id)
+        && isValidId(data.farmerId)
+        && data.farmerName is string && data.farmerName.size() >= 1 && data.farmerName.size() <= 100
+        && isValidId(data.farmId)
+        && data.farmName is string && data.farmName.size() >= 1 && data.farmName.size() <= 100
+        && data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.startTimeMs is int && data.startTimeMs > 0
+        && data.stopTimeMs is int && data.stopTimeMs >= data.startTimeMs
+        && (data.pausedMinutes is int || data.pausedMinutes is float) && data.pausedMinutes >= 0
+        && data.pausedMs is int && data.pausedMs >= 0
+        && (data.billableMinutes is int || data.billableMinutes is float) && data.billableMinutes >= 0
+        && (data.hourlyRateSnapshot is int || data.hourlyRateSnapshot is float) && data.hourlyRateSnapshot > 0 && data.hourlyRateSnapshot <= 50000
+        && (data.chargeAmount is int || data.chargeAmount is float) && data.chargeAmount >= 0
+        && data.source in ['live', 'manual']
+        && data.notes is string && data.notes.size() <= 300
+        && isValidId(data.loggedByUid)
+        && data.loggedByDeviceName is string && data.loggedByDeviceName.size() >= 1 && data.loggedByDeviceName.size() <= 80
+        && isValidId(data.ownerUid)
+        && isValidMemberUids(data.memberUids)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'activeWorkspaceId', 'updatedAt']);
+      allow delete: if false;
+
+      match /memberships/{workspaceId} {
+        allow get: if isValidId(userId) && isValidId(workspaceId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(workspaceId) && isOwner(userId)
+          && isValidWorkspaceMembership(incoming(), workspaceId)
+          && incoming().joinedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(workspaceId) && isOwner(userId)
+          && isValidWorkspaceMembership(incoming(), workspaceId)
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['workspaceName', 'role']);
+        allow delete: if isValidId(userId) && isValidId(workspaceId) && isOwner(userId);
+      }
+    }
+
+    match /workspaceInvites/{inviteCode} {
+      allow get: if isVerifiedUser() && inviteCode is string && inviteCode.size() == 6 && inviteCode.matches('^[A-Z0-9]{6}$');
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && inviteCode is string && inviteCode.size() == 6 && inviteCode.matches('^[A-Z0-9]{6}$')
+        && isValidWorkspaceInvite(incoming(), inviteCode)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceId))
+        && get(/databases/$(database)/documents/workspaces/$(incoming().workspaceId)).data.ownerUid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && inviteCode is string && inviteCode.size() == 6 && inviteCode.matches('^[A-Z0-9]{6}$')
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+      allow list: if isVerifiedUser()
+        && (resource.data.ownerUid == request.auth.uid || (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids));
+      allow create: if isValidId(workspaceId) && isVerifiedUser()
+        && isValidWorkspace(incoming(), workspaceId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().memberUids == [request.auth.uid]
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(workspaceId) && isVerifiedUser()
+        && isValidWorkspace(incoming(), workspaceId)
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner updates workspace settings (name, rate, inviteCode)
+          (isWorkspaceOwner(workspaceId)
+            && incoming().memberUids == existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'hourlyRate', 'inviteCode', 'updatedAt']))
+          ||
+          // Action 2: Owner removes an operator member
+          (isWorkspaceOwner(workspaceId)
+            && incoming().memberUids.size() < existing().memberUids.size()
+            && incoming().ownerUid in incoming().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          ||
+          // Action 3: Invited operator joins workspace (capped at 4 members)
+          (!(request.auth.uid in existing().memberUids)
+            && incoming().memberUids.size() == existing().memberUids.size() + 1
+            && incoming().memberUids.size() <= 4
+            && incoming().memberUids.hasAll(existing().memberUids)
+            && request.auth.uid in incoming().memberUids
+            && existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow get: if isValidId(workspaceId) && isValidId(memberId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids));
+        allow create: if isValidId(workspaceId) && isValidId(memberId) && isVerifiedUser()
+          && memberId == request.auth.uid
+          && isValidWorkspaceMember(incoming(), memberId)
+          && incoming().joinedAt == request.time
+          && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+          && incoming().ownerUid == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid
+          && (
+            // Workspace owner creating their own member record
+            (incoming().role == 'owner'
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid == request.auth.uid
+              && incoming().inviteCodeUsed == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.inviteCode)
+            ||
+            // Invited operator joining with matching inviteCode
+            (incoming().role == 'operator'
+              && incoming().inviteCodeUsed == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.inviteCode
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids.size() < 4)
+          );
+        allow update: if isValidId(workspaceId) && isValidId(memberId) && isWorkspaceMember(workspaceId)
+          && isValidWorkspaceMember(incoming(), memberId)
+          && incoming().uid == existing().uid
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().role == existing().role
+          && incoming().inviteCodeUsed == existing().inviteCodeUsed
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+          && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']);
+        allow delete: if isValidId(workspaceId) && isValidId(memberId)
+          && (isWorkspaceOwner(workspaceId) || request.auth.uid == memberId);
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isValidId(workspaceId) && isValidId(deviceId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids));
+        allow create: if isValidId(workspaceId) && isValidId(deviceId) && isWorkspaceMember(workspaceId)
+          && isValidConnectedDevice(incoming(), deviceId)
+          && incoming().operatorUid == request.auth.uid
+          && incoming().ownerUid == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid
+          && incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+          && incoming().createdAt == request.time
+          && incoming().lastActiveAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(deviceId) && isWorkspaceMember(workspaceId)
+          && isValidConnectedDevice(incoming(), deviceId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && (
+            (incoming().operatorUid == request.auth.uid
+              && incoming().lastActiveAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'operatorName', 'lastActiveAt', 'memberUids']))
+            ||
+            (incoming().operatorUid == existing().operatorUid
+              && incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+              && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(deviceId)
+          && isWorkspaceMember(workspaceId);
+      }
+
+      match /motorState/{stateId} {
+        allow get: if isValidId(workspaceId) && stateId == 'current' && isWorkspaceMember(workspaceId);
+        allow list: if false;
+        allow create: if isValidId(workspaceId) && stateId == 'current' && isWorkspaceMember(workspaceId)
+          && isValidMotorState(incoming())
+          && incoming().status == 'idle'
+          && incoming().ownerUid == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid
+          && incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && stateId == 'current' && isWorkspaceMember(workspaceId)
+          && isValidMotorState(incoming())
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Start motor (ONLY allowed when idle!)
+            (existing().status == 'idle'
+              && incoming().status == 'running'
+              && incoming().sessionId != null
+              && incoming().farmerId != null
+              && incoming().farmId != null
+              && incoming().startedAtMs != null
+              && incoming().pausedAtMs == null
+              && incoming().startedByUid == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'sessionId', 'farmerId', 'farmerName', 'farmId', 'farmName',
+                'startedAtMs', 'pausedAtMs', 'accumulatedPausedMs', 'hourlyRateAtStart',
+                'startedByUid', 'startedByDeviceId', 'startedByDeviceName', 'updatedAt'
+              ]))
+            ||
+            // Action 2: Pause motor for power cut (ONLY allowed when running!)
+            (existing().status == 'running'
+              && incoming().status == 'paused'
+              && incoming().sessionId == existing().sessionId
+              && incoming().startedAtMs == existing().startedAtMs
+              && incoming().pausedAtMs != null
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'pausedAtMs', 'updatedAt']))
+            ||
+            // Action 3: Resume motor after power cut (ONLY allowed when paused!)
+            (existing().status == 'paused'
+              && incoming().status == 'running'
+              && incoming().sessionId == existing().sessionId
+              && incoming().startedAtMs == existing().startedAtMs
+              && incoming().pausedAtMs == null
+              && incoming().accumulatedPausedMs >= existing().accumulatedPausedMs
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'pausedAtMs', 'accumulatedPausedMs', 'updatedAt']))
+            ||
+            // Action 4: Stop motor and release lock (ONLY allowed when running or paused!)
+            (existing().status in ['running', 'paused']
+              && incoming().status == 'idle'
+              && incoming().sessionId == null
+              && incoming().farmerId == null
+              && incoming().farmerName == null
+              && incoming().farmId == null
+              && incoming().farmName == null
+              && incoming().startedAtMs == null
+              && incoming().pausedAtMs == null
+              && incoming().accumulatedPausedMs == 0
+              && incoming().hourlyRateAtStart == 0
+              && incoming().startedByUid == null
+              && incoming().startedByDeviceId == null
+              && incoming().startedByDeviceName == null
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'sessionId', 'farmerId', 'farmerName', 'farmId', 'farmName',
+                'startedAtMs', 'pausedAtMs', 'accumulatedPausedMs', 'hourlyRateAtStart',
+                'startedByUid', 'startedByDeviceId', 'startedByDeviceName', 'updatedAt'
+              ]))
+            ||
+            // Action 5: Sync memberUids when workspace membership changes
+            (incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+              && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      match /farmers/{farmerId} {
+        allow get: if isValidId(workspaceId) && isValidId(farmerId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids));
+        allow create: if isValidId(workspaceId) && isValidId(farmerId) && isWorkspaceMember(workspaceId)
+          && isValidFarmer(incoming(), farmerId)
+          && incoming().ownerUid == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid
+          && incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(farmerId) && isWorkspaceMember(workspaceId)
+          && isValidFarmer(incoming(), farmerId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'mobile', 'updatedAt'])
+            ||
+            (incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+              && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(farmerId) && isWorkspaceMember(workspaceId);
+      }
+
+      match /farms/{farmId} {
+        allow get: if isValidId(workspaceId) && isValidId(farmId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids));
+        allow create: if isValidId(workspaceId) && isValidId(farmId) && isWorkspaceMember(workspaceId)
+          && isValidFarm(incoming(), farmId)
+          && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/farmers/$(incoming().farmerId))
+          && incoming().ownerUid == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid
+          && incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(farmId) && isWorkspaceMember(workspaceId)
+          && isValidFarm(incoming(), farmId)
+          && incoming().id == existing().id
+          && incoming().farmerId == existing().farmerId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+            ||
+            (incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+              && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(farmId) && isWorkspaceMember(workspaceId);
+      }
+
+      match /sessions/{sessionId} {
+        allow get: if isValidId(workspaceId) && isValidId(sessionId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || (resource.data.memberUids is list && request.auth.uid in resource.data.memberUids));
+        allow create: if isValidId(workspaceId) && isValidId(sessionId) && isWorkspaceMember(workspaceId)
+          && isValidMotorSession(incoming(), sessionId)
+          && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/farmers/$(incoming().farmerId))
+          && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/farms/$(incoming().farmId))
+          && incoming().loggedByUid == request.auth.uid
+          && incoming().ownerUid == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid
+          && incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(workspaceId) && isValidId(sessionId) && isWorkspaceMember(workspaceId)
+          && isValidMotorSession(incoming(), sessionId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().loggedByUid == existing().loggedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (exists(/databases/$(database)/documents/workspaces/$(workspaceId)/farmers/$(incoming().farmerId))
+              && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/farms/$(incoming().farmId))
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'farmerId', 'farmerName', 'farmId', 'farmName', 'date',
+                'startTimeMs', 'stopTimeMs', 'pausedMinutes', 'pausedMs',
+                'billableMinutes', 'chargeAmount', 'notes', 'updatedAt'
+              ]))
+            ||
+            (incoming().memberUids == get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberUids
+              && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(sessionId) && isWorkspaceMember(workspaceId);
+      }
+    }
+  }
+}

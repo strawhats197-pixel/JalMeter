@@ -1,0 +1,8 @@
+{
+  "name": "JalMeter",
+  "description": "Cloud-synced water pump motor time logger and farmer billing ledger with multi-phone live lock, power-cut pause tracking, and date-range reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
