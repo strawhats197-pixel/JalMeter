@@ -179,6 +179,94 @@ class PumpRepository {
         return wsId
     }
 
+    suspend fun joinWorkspaceByCode(rawCode: String, user: FirebaseUser): String {
+        val code = rawCode.trim().uppercase(Locale.US)
+        require(code.matches(Regex("^[A-Z0-9]{6}$"))) { "Enter a 6-character invite code." }
+        val inviteSnap = db.collection("workspaceInvites").document(code).get().await()
+        require(inviteSnap.exists()) { "Invite code not found." }
+
+        val wsId = inviteSnap.getString("workspaceId") ?: error("Missing workspaceId")
+        val wsName = inviteSnap.getString("workspaceName") ?: "Pump Station"
+        val ownerUid = inviteSnap.getString("ownerUid") ?: error("Missing ownerUid")
+
+        if (ownerUid == user.uid) {
+            db.collection("users").document(user.uid).update(
+                mapOf("activeWorkspaceId" to wsId, "updatedAt" to FieldValue.serverTimestamp())
+            ).await()
+            return wsId
+        }
+
+        val displayName = (user.displayName ?: user.email?.substringBefore("@") ?: "Operator").take(100)
+        val email = (user.email ?: "").take(150)
+
+        db.runBatch { batch ->
+            batch.set(
+                db.collection("workspaces").document(wsId).collection("members").document(user.uid),
+                mapOf(
+                    "uid" to user.uid,
+                    "displayName" to displayName,
+                    "email" to email,
+                    "role" to "operator",
+                    "inviteCodeUsed" to code,
+                    "ownerUid" to ownerUid,
+                    "memberUids" to listOf(ownerUid, user.uid),
+                    "joinedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                db.collection("workspaces").document(wsId),
+                mapOf(
+                    "memberUids" to com.google.firebase.firestore.FieldValue.arrayUnion(user.uid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.set(
+                db.collection("users").document(user.uid).collection("memberships").document(wsId),
+                mapOf(
+                    "workspaceId" to wsId,
+                    "workspaceName" to wsName,
+                    "role" to "operator",
+                    "joinedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                db.collection("users").document(user.uid),
+                mapOf("activeWorkspaceId" to wsId, "updatedAt" to FieldValue.serverTimestamp())
+            )
+        }.await()
+
+        return wsId
+    }
+
+    suspend fun registerDevice(workspace: Workspace, user: FirebaseUser, deviceId: String, deviceName: String) {
+        val ref = db.collection("workspaces").document(workspace.id).collection("devices").document(deviceId)
+        val operatorName = (user.displayName ?: user.email?.substringBefore("@") ?: "Operator").take(100)
+        val snap = ref.get().await()
+        if (snap.exists()) {
+            ref.update(
+                mapOf(
+                    "deviceName" to deviceName.take(80),
+                    "operatorName" to operatorName,
+                    "memberUids" to workspace.memberUids,
+                    "lastActiveAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        } else {
+            ref.set(
+                mapOf(
+                    "id" to deviceId,
+                    "deviceName" to deviceName.take(80),
+                    "operatorUid" to user.uid,
+                    "operatorName" to operatorName,
+                    "ownerUid" to workspace.ownerUid,
+                    "memberUids" to workspace.memberUids,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "lastActiveAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+    }
+
     fun observeWorkspace(wsId: String): Flow<Pair<Workspace?, SyncStatus>> = callbackFlow {
         val reg = db.collection("workspaces").document(wsId)
             .addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
@@ -379,13 +467,12 @@ class PumpRepository {
 
     suspend fun addFarmerAndFarm(workspace: Workspace, name: String, mobile: String, farmName: String) {
         val farmerId = newId("frm")
-        val farmId = newId("plot")
         db.collection("workspaces").document(workspace.id).collection("farmers").document(farmerId)
             .set(
                 mapOf(
                     "id" to farmerId,
-                    "name" to name.trim(),
-                    "mobile" to mobile.trim(),
+                    "name" to name.trim().take(100),
+                    "mobile" to mobile.trim().take(20),
                     "ownerUid" to workspace.ownerUid,
                     "memberUids" to workspace.memberUids,
                     "createdAt" to FieldValue.serverTimestamp(),
@@ -394,19 +481,123 @@ class PumpRepository {
             ).await()
 
         if (farmName.isNotBlank()) {
-            db.collection("workspaces").document(workspace.id).collection("farms").document(farmId)
-                .set(
-                    mapOf(
-                        "id" to farmId,
-                        "farmerId" to farmerId,
-                        "name" to farmName.trim(),
-                        "ownerUid" to workspace.ownerUid,
-                        "memberUids" to workspace.memberUids,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            addFarm(workspace, farmerId, farmName)
         }
+    }
+
+    suspend fun addFarm(workspace: Workspace, farmerId: String, farmName: String) {
+        val farmId = newId("plot")
+        db.collection("workspaces").document(workspace.id).collection("farms").document(farmId)
+            .set(
+                mapOf(
+                    "id" to farmId,
+                    "farmerId" to farmerId,
+                    "name" to farmName.trim().take(100),
+                    "ownerUid" to workspace.ownerUid,
+                    "memberUids" to workspace.memberUids,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+    }
+
+    suspend fun deleteFarmer(workspaceId: String, farmerId: String, farms: List<Farm>) {
+        db.runBatch { batch ->
+            farms.filter { it.farmerId == farmerId }.forEach { farm ->
+                batch.delete(db.collection("workspaces").document(workspaceId).collection("farms").document(farm.id))
+            }
+            batch.delete(db.collection("workspaces").document(workspaceId).collection("farmers").document(farmerId))
+        }.await()
+    }
+
+    suspend fun saveManualSession(
+        workspace: Workspace,
+        farmer: Farmer,
+        farm: Farm,
+        startTimeMs: Long,
+        stopTimeMs: Long,
+        pausedMinutes: Int,
+        notes: String,
+        uid: String,
+        deviceName: String
+    ) {
+        require(stopTimeMs >= startTimeMs) { "Stop time must be after start time." }
+        val totalMins = ((stopTimeMs - startTimeMs) / 60000.0).roundToInt()
+        val cleanPaused = max(0, pausedMinutes)
+        require(cleanPaused <= totalMins) { "Paused minutes cannot exceed total run." }
+        val billableMinutes = max(0, totalMins - cleanPaused)
+        val rate = workspace.hourlyRate
+        val charge = BillingFormatter.calculateCharge(billableMinutes.toDouble(), rate)
+        val sessionId = newId("ses")
+
+        db.collection("workspaces").document(workspace.id).collection("sessions").document(sessionId)
+            .set(
+                mapOf(
+                    "id" to sessionId,
+                    "farmerId" to farmer.id,
+                    "farmerName" to farmer.name,
+                    "farmId" to farm.id,
+                    "farmName" to farm.name,
+                    "date" to toLocalDate(startTimeMs),
+                    "startTimeMs" to startTimeMs,
+                    "stopTimeMs" to stopTimeMs,
+                    "pausedMinutes" to cleanPaused,
+                    "pausedMs" to cleanPaused * 60000L,
+                    "billableMinutes" to billableMinutes,
+                    "hourlyRateSnapshot" to rate,
+                    "chargeAmount" to charge,
+                    "source" to "manual",
+                    "notes" to notes.trim().take(300),
+                    "loggedByUid" to uid,
+                    "loggedByDeviceName" to deviceName,
+                    "ownerUid" to workspace.ownerUid,
+                    "memberUids" to workspace.memberUids,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+    }
+
+    suspend fun updateSession(
+        workspaceId: String,
+        existing: MotorSession,
+        farmer: Farmer,
+        farm: Farm,
+        startTimeMs: Long,
+        stopTimeMs: Long,
+        pausedMinutes: Int,
+        notes: String
+    ) {
+        require(stopTimeMs >= startTimeMs) { "Stop time must be after start time." }
+        val totalMins = ((stopTimeMs - startTimeMs) / 60000.0).roundToInt()
+        val cleanPaused = max(0, pausedMinutes)
+        require(cleanPaused <= totalMins) { "Paused minutes cannot exceed total run." }
+        val billableMinutes = max(0, totalMins - cleanPaused)
+        val charge = BillingFormatter.calculateCharge(billableMinutes.toDouble(), existing.hourlyRateSnapshot)
+
+        db.collection("workspaces").document(workspaceId).collection("sessions").document(existing.id)
+            .update(
+                mapOf(
+                    "farmerId" to farmer.id,
+                    "farmerName" to farmer.name,
+                    "farmId" to farm.id,
+                    "farmName" to farm.name,
+                    "date" to toLocalDate(startTimeMs),
+                    "startTimeMs" to startTimeMs,
+                    "stopTimeMs" to stopTimeMs,
+                    "pausedMinutes" to cleanPaused,
+                    "pausedMs" to cleanPaused * 60000L,
+                    "billableMinutes" to billableMinutes,
+                    "chargeAmount" to charge,
+                    "notes" to notes.trim().take(300),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+    }
+
+    suspend fun deleteSession(workspaceId: String, sessionId: String) {
+        db.collection("workspaces").document(workspaceId).collection("sessions").document(sessionId)
+            .delete().await()
     }
 
     suspend fun updateHourlyRate(workspaceId: String, newRate: Double) {
